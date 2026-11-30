@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Bardola · transmissão</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0E0F0B; overflow: hidden; }
+  video { width: 100%; height: 100%; object-fit: contain; display: block; background: #0E0F0B; }
+  #vazio { position: absolute; inset: 0; display: grid; place-items: center; color: #9C9883; font: 12px "Segoe UI", sans-serif; text-align: center; padding: 16px; }
+</style>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" integrity="sha384-nlUQ8ZqCbvStErob+biJNzSgltf6urV3VGqhfIfzhmg9RXmpeRm76ELw0pYnKlTR" crossorigin="anonymous"></script>
+</head>
+<body>
+<video id="previa" autoplay muted playsinline></video>
+<div id="vazio">A prévia aparece aqui quando você escolher a janela.</div>
+<script>
+// Página interna do Bardola. O Bardola captura a janela escolhida e entrega cada quadro numa área de
+// memória compartilhada; o som do app chega em pedaços. Daqui tudo vai aos amigos por WebRTC, usando o
+// PeerJS só para apresentar os dois lados.
+const LIMITE = 5;
+const avisar = obj => chrome.webview.postMessage(JSON.stringify(obj));
+
+let peer = null;
+let gerador = null, escritor = null;   // faixa de vídeo alimentada pelos quadros do Bardola
+let ultimo = null, ultimoEm = 0;       // último quadro, para reenviar quando a janela fica parada
+let somCtx = null, somNo = null, somFaixa = null;
+let pausado = false;
+const amigos = new Map();  // peerId -> { nome, desde, conexao, chamada }
+const areas = new Map();   // área -> { geracao, buffer }
+let geracaoAtual = 0;
+
+function streamAtual() {
+  const faixas = [];
+  if (gerador) faixas.push(gerador);
+  if (somFaixa) faixas.push(somFaixa);
+  return new MediaStream(faixas);
+}
+
+function listaAmigos() {
+  avisar({ tipo: "amigos", lista: [...amigos].map(([id, a]) => ({ id, nome: a.nome, desde: a.desde })) });
+}
+
+// ---------- Vídeo ----------
+
+function prepararVideo() {
+  if (gerador) return;
+  gerador = new MediaStreamTrackGenerator({ kind: "video" });
+  gerador.contentHint = "motion";
+  escritor = gerador.writable.getWriter();
+  gerador.enabled = !pausado;
+  document.getElementById("previa").srcObject = new MediaStream([gerador]);
+}
+
+function escrever(quadro) {
+  if (!escritor || escritor.desiredSize <= 0) { quadro.close(); return; }
+  escritor.write(quadro).catch(() => {});
+}
+
+chrome.webview.addEventListener("sharedbufferreceived", e => {
+  const { geracao, area } = e.additionalData;
+  if (geracao > geracaoAtual) {
+    // Áreas novas (a janela cresceu): devolve as antigas.
+    for (const a of areas.values()) { try { chrome.webview.releaseBuffer(a.buffer); } catch {} }
+    areas.clear();
+    geracaoAtual = geracao;
+  }
+  if (geracao === geracaoAtual) areas.set(area, { geracao, buffer: e.getBuffer() });
+  else { try { chrome.webview.releaseBuffer(e.getBuffer()); } catch {} }
+});
+
+function receberQuadro(texto) {
+  const [geracao, area, largura, altura, passo] = texto.split(":").map(Number);
+  const a = areas.get(area);
+  if (!gerador || !a || a.geracao !== geracao) return;
+  // O VideoFrame copia os pixels: a área já pode ser reaproveitada pelo Bardola em seguida.
+  const quadro = new VideoFrame(new Uint8Array(a.buffer, 0, passo * altura), {
+    format: "BGRA", codedWidth: largura, codedHeight: altura,
+    timestamp: Math.round(performance.now() * 1000), layout: [{ offset: 0, stride: passo }]
+  });
+  ultimo?.close();
+  ultimo = quadro.clone();
+  ultimoEm = performance.now();
+  document.getElementById("vazio").style.display = "none";
+  escrever(quadro);
+}
+
+// A captura só manda quadro quando a janela muda. Parada, o último quadro é repetido para que
+// quem acabou de entrar receba imagem e a conexão não fique sem vídeo.
+function repetirUltimo() {
+  if (!ultimo || !gerador) return;
+  ultimoEm = performance.now();
+  escrever(new VideoFrame(ultimo, { timestamp: Math.round(ultimoEm * 1000) }));
+}
+setInterval(() => { if (performance.now() - ultimoEm > 500) repetirUltimo(); }, 250);
+
+// ---------- Som ----------
+// Chega do Bardola em pedaços de float32 estéreo a 48 kHz. Uma fila curta no AudioWorklet
+// mantém o atraso baixo: se acumular mais de meio segundo, descarta o excesso.
+const PROCESSADOR = `
+class Fila extends AudioWorkletProcessor {
+  constructor() { super(); this.fila = []; this.pos = 0;
+    this.port.onmessage = e => { this.fila.push(e.data); if (this.fila.length > 25) this.fila.splice(0, this.fila.length - 8); }; }
+  process(_, saidas) {
+    const esq = saidas[0][0], dir = saidas[0][1];
+    for (let i = 0; i < esq.length; i++) {
+      if (!this.fila.length) { esq[i] = 0; dir[i] = 0; continue; }
+      const b = this.fila[0]; esq[i] = b[this.pos]; dir[i] = b[this.pos + 1]; this.pos += 2;
+      if (this.pos >= b.length) { this.fila.shift(); this.pos = 0; }
+    }
+    return true;
+  }
+}
+registerProcessor("fila", Fila);`;
+
+async function prepararSom() {
+  if (somCtx) return;
+  somCtx = new AudioContext({ sampleRate: 48000 });
+  const url = URL.createObjectURL(new Blob([PROCESSADOR], { type: "application/javascript" }));
+  await somCtx.audioWorklet.addModule(url);
+  somNo = new AudioWorkletNode(somCtx, "fila", { numberOfInputs: 0, outputChannelCount: [2] });
+  const destino = somCtx.createMediaStreamDestination();
+  somNo.connect(destino);
+  somFaixa = destino.stream.getAudioTracks()[0];
+  somFaixa.enabled = !pausado;
+  await somCtx.resume();
+}
+
+function receberSom(base64) {
+  if (!somNo) return;
+  const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+  const amostras = new Float32Array(bytes.buffer);
+  somNo.port.postMessage(amostras, [amostras.buffer]);
+}
+
+// ---------- Amigos ----------
+
+function ligarAmigo(conexao) {
+  if (amigos.size >= LIMITE) {
+    conexao.on("open", () => { conexao.send({ tipo: "cheio" }); setTimeout(() => conexao.close(), 500); });
+    return;
+  }
+  const nome = String(conexao.metadata?.nome || "Amigo").slice(0, 24);
+  const amigo = { nome, desde: Date.now(), conexao, chamada: null };
+  amigos.set(conexao.peer, amigo);
+  conexao.on("open", () => {
+    conexao.send({ tipo: pausado ? "pausado" : "ao-vivo" });
+    amigo.chamada = peer.call(conexao.peer, streamAtual());
+    amigo.chamada.on("close", () => sair(conexao.peer));
+    amigo.chamada.on("error", () => sair(conexao.peer));
+    setTimeout(repetirUltimo, 300);
+    listaAmigos();
+  });
+  conexao.on("close", () => sair(conexao.peer));
+  conexao.on("error", () => sair(conexao.peer));
+}
+
+function sair(id) {
+  const a = amigos.get(id);
+  if (!a) return;
+  amigos.delete(id);
+  try { a.chamada?.close(); } catch {}
+  try { a.conexao.close(); } catch {}
+  listaAmigos();
+}
+
+// ---------- Comandos do Bardola ----------
+
+async function iniciar(id) {
+  try { await prepararSom(); } catch { /* sem som, a imagem segue */ }
+  prepararVideo();
+  peer = new Peer(id, { debug: 1 });
+  peer.on("open", meuId => avisar({ tipo: "no-ar", id: meuId }));
+  peer.on("connection", ligarAmigo);
+  peer.on("disconnected", () => { if (peer && !peer.destroyed) peer.reconnect(); });
+  peer.on("error", e => avisar({ tipo: "erro", texto: e.type === "network" || e.type === "server-error" || e.type === "socket-error"
+      ? "Sem conexão com o servidor de apresentação. Verifique a internet."
+      : e.type === "unavailable-id" ? "Este link já está em uso. Tente de novo." : (e.message || e.type) }));
+}
+
+function encerrar() {
+  for (const a of amigos.values()) { try { a.conexao.send({ tipo: "fim" }); } catch {} }
+  setTimeout(() => {
+    for (const id of [...amigos.keys()]) sair(id);
+    peer?.destroy(); peer = null;
+    try { escritor?.releaseLock(); } catch {}
+    gerador?.stop(); gerador = null; escritor = null;
+    ultimo?.close(); ultimo = null;
+    document.getElementById("previa").srcObject = null;
+    document.getElementById("vazio").style.display = "grid";
+    avisar({ tipo: "fim" });
+  }, 400);
+}
+
+function pausar(valor) {
+  pausado = valor;
+  if (gerador) gerador.enabled = !valor;
+  if (somFaixa) somFaixa.enabled = !valor;
+  for (const a of amigos.values()) { try { a.conexao.send({ tipo: valor ? "pausado" : "ao-vivo" }); } catch {} }
+}
+
+chrome.webview.addEventListener("message", e => {
+  const dado = e.data;
+  if (typeof dado === "string") {
+    const c = dado.charCodeAt(0);
+    if (c === 70 /* "F" */) { receberQuadro(dado.slice(1)); return; }
+    if (c === 65 /* "A" */) { receberSom(dado.slice(1)); return; }
+  }
+  const m = typeof dado === "string" ? JSON.parse(dado) : dado;
+  if (m.tipo === "iniciar") iniciar(m.id);
+  else if (m.tipo === "pausar") pausar(m.valor);
+  else if (m.tipo === "encerrar") encerrar();
+  else if (m.tipo === "remover") { const a = amigos.get(m.id); try { a?.conexao.send({ tipo: "removido" }); } catch {} setTimeout(() => sair(m.id), 300); }
+});
+avisar({ tipo: "pronta", peerjs: typeof Peer === "function", gerador: typeof MediaStreamTrackGenerator === "function" });
+</script>
+</body>
+</html>

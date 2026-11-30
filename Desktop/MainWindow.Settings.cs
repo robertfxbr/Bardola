@@ -123,7 +123,11 @@ public partial class MainWindow
         ResearchDetails.Children.Add(Card(updates));
         RefreshUpdateButton();
         var privacy=new StackPanel();
-        privacy.Children.Add(SettingRow("Modo ghost","Oculta o Bardola e seus overlays de transmissões e gravações compatíveis com a proteção de captura do Windows.",preferences.GhostMode,SetGhostMode));
+        privacy.Children.Add(SettingRow("Modo ghost","Oculta o Bardola e seus overlays de transmissões e gravações compatíveis com a proteção de captura do Windows. Não funciona junto com Transmitir.",preferences.GhostMode,value=>{
+            // Ligar o ghost no meio de uma transmissão pede confirmação, porque encerra a transmissão.
+            if(value && !ConfirmGhostDuringStream()){Dispatcher.BeginInvoke(BuildResearch);return;}
+            SetGhostMode(value);
+        }));
         ghostWarning=Text("",12,false,Accent,top:6);
         privacy.Children.Add(ghostWarning);
         RefreshGhostStatus();

@@ -350,16 +350,16 @@ public partial class MainWindow : Window
     }
 
     void ShowPage(UIElement target,Button nav,string title,string eyebrow)
-    {foreach(var p in new UIElement[]{BuildPage,GamePage,SavedPage,ResearchPage,AccountPage,ChampionPage})p.Visibility=p==target?Visibility.Visible:Visibility.Collapsed;PageTitle.Text=title;PageEyebrow.Text=eyebrow;SetNav(nav);}
+    {foreach(var p in new UIElement[]{BuildPage,GamePage,SavedPage,ResearchPage,AccountPage,ChampionPage,StreamPage})p.Visibility=p==target?Visibility.Visible:Visibility.Collapsed;PageTitle.Text=title;PageEyebrow.Text=eyebrow;SetNav(nav);}
     void SetNav(Button nav)
-    {foreach(var b in new[]{BuildNav,ChampionNav,GameNav,AccountNav,SavedNav,ResearchNav}){b.Background=Theme("noite-painel");b.Foreground=b==nav?Accent:Muted;b.BorderBrush=b==nav?Accent:Theme("noite-painel");}}
+    {foreach(var b in new[]{BuildNav,ChampionNav,GameNav,AccountNav,SavedNav,StreamNav,ResearchNav}){b.Background=Theme("noite-painel");b.Foreground=b==nav?Accent:Muted;b.BorderBrush=b==nav?Accent:Theme("noite-painel");}}
     void ShowBuilds(object sender,RoutedEventArgs e)=>ShowPage(BuildPage,BuildNav,"Build do campeão","LEAGUE OF LEGENDS");
     void ShowGame(object sender,RoutedEventArgs e){ShowPage(GamePage,GameNav,"Partida","LEAGUE OF LEGENDS");RenderGame();}
     void ShowSaved(object sender,RoutedEventArgs e){ShowPage(SavedPage,SavedNav,"Seu repertório.","CAMPEÕES FAVORITOS");RenderSaved();}
     void ShowResearch(object sender,RoutedEventArgs e){BuildResearch();ShowPage(ResearchPage,ResearchNav,"Configurações","PREFERÊNCIAS DO BARDOLA");}
     void ShowAccount(object sender,RoutedEventArgs e){ShowPage(AccountPage,AccountNav,"Perfil e histórico","LEAGUE OF LEGENDS");RenderAccount();}
     void OnClosed(object? sender,EventArgs e)
-    {ready=false;cardPoll.Stop();cardOverlay?.Close();relicPoll.Stop();ClearRelicReadings();mapOverlay?.Close();calibrationWindow?.Close();pollTimer.Stop();selectionTimer.Stop();updateTimer.Stop();lifetime.Cancel();nativeTimerRequest?.Cancel();overlay?.Close();request?.Cancel();accountRequest?.Cancel();importRequest?.Cancel();compact?.Close();ghost.Dispose();remote.Dispose();game.Dispose();lifetime.Dispose();}
+    {ready=false;cardPoll.Stop();cardOverlay?.Close();relicPoll.Stop();ClearRelicReadings();mapOverlay?.Close();calibrationWindow?.Close();pollTimer.Stop();selectionTimer.Stop();updateTimer.Stop();lifetime.Cancel();nativeTimerRequest?.Cancel();overlay?.Close();request?.Cancel();accountRequest?.Cancel();importRequest?.Cancel();compact?.Close();StopStreamOnClose();ghost.Dispose();remote.Dispose();game.Dispose();lifetime.Dispose();}
 
     async void LoadIcon(Image target,string url,CancellationToken token)
     {
